@@ -1,7 +1,6 @@
 import * as path from 'path';
-import { TestImpact, PlaywrightTest } from './types';
-import { getCommitDiff, isTestFile, isHelperFile, getFileAtCommit, getFileAtParentCommit } from './gitUtils';
-import { parsePlaywrightTestFile, getTestFiles, extractHelperMethods, findTestsUsingHelper } from './testParser';
+import { TestImpact } from './types';
+import { getCommitDiff, isTestFile, getFileAtCommit, getFileAtParentCommit } from './gitUtils';
 
 /**
  * Analyzes the impact of a commit on Playwright tests
@@ -16,11 +15,11 @@ export async function analyzeCommitImpact(commitSha: string, repoPath: string): 
     for (const diff of diffs) {
       if (isTestFile(diff.fileName)) {
         // Direct test file changes
-        const testImpacts = await analyzeTestFileChanges(commitSha, diff.fileName, repoPath, diff.status);
+        const testImpacts = analyzeTestFileChanges(commitSha, diff.fileName, repoPath, diff.status);
         impacts.push(...testImpacts);
-      } else if (isHelperFile(diff.fileName) || diff.fileName.endsWith('.ts')) {
-        // Helper file changes that might impact tests
-        const helperImpacts = await analyzeHelperFileChanges(commitSha, diff.fileName, repoPath);
+      } else if (isHelperFile(diff.fileName, repoPath)) {
+        // Helper file changes - find which tests import this file
+        const helperImpacts = findTestsUsingHelperFile(diff.fileName, repoPath);
         impacts.push(...helperImpacts);
       }
     }
@@ -34,67 +33,42 @@ export async function analyzeCommitImpact(commitSha: string, repoPath: string): 
 /**
  * Analyzes changes to test files
  */
-async function analyzeTestFileChanges(
+function analyzeTestFileChanges(
   commitSha: string,
   filePath: string,
   repoPath: string,
   status: 'added' | 'deleted' | 'modified'
-): Promise<TestImpact[]> {
+): TestImpact[] {
   const impacts: TestImpact[] = [];
   
   if (status === 'added') {
     // New test file - all tests are added
     const content = getFileAtCommit(commitSha, filePath, repoPath);
-    const tempFilePath = path.join(repoPath, filePath);
-    
-    // Create a temporary file to parse
-    const fs = require('fs');
-    const tempDir = path.dirname(tempFilePath);
-    if (!fs.existsSync(tempDir)) {
-      fs.mkdirSync(tempDir, { recursive: true });
-    }
-    fs.writeFileSync(tempFilePath + '.temp', content);
-    
-    const tests = parsePlaywrightTestFile(tempFilePath + '.temp');
+    const tests = extractTestsFromContent(content);
     
     for (const test of tests) {
-      if (test.type === 'test') {
-        impacts.push({
-          testName: test.name,
-          filePath,
-          action: 'added'
-        });
-      }
+      impacts.push({
+        testName: test.name,
+        filePath,
+        action: 'added'
+      });
     }
-    
-    // Clean up temp file
-    try {
-      fs.unlinkSync(tempFilePath + '.temp');
-    } catch {}
     
   } else if (status === 'deleted') {
     // Deleted test file - all tests are removed
     const parentContent = getFileAtParentCommit(commitSha, filePath, repoPath);
+    const tests = extractTestsFromContent(parentContent);
     
-    if (parentContent.trim()) {
-      // Parse the parent content to find removed tests
-      const lines = parentContent.split('\n');
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
-        const testMatch = line.match(/test\s*\(\s*['"`]([^'"`]+)['"`]/);
-        if (testMatch) {
-          impacts.push({
-            testName: testMatch[1],
-            filePath,
-            action: 'removed'
-          });
-        }
-      }
+    for (const test of tests) {
+      impacts.push({
+        testName: test.name,
+        filePath,
+        action: 'removed'
+      });
     }
-    // If parent file was empty, no tests to report as removed
     
   } else {
-    // Modified test file - compare before and after
+    // Modified test file - check for added/removed tests
     const currentContent = getFileAtCommit(commitSha, filePath, repoPath);
     const parentContent = getFileAtParentCommit(commitSha, filePath, repoPath);
     
@@ -122,47 +96,22 @@ async function analyzeTestFileChanges(
         });
       }
     }
-  }
-  
-  return impacts;
-}
-
-/**
- * Analyzes changes to helper files
- */
-async function analyzeHelperFileChanges(
-  commitSha: string,
-  filePath: string,
-  repoPath: string
-): Promise<TestImpact[]> {
-  const impacts: TestImpact[] = [];
-  
-  try {
-    // Get all test files in the repository
-    const testFiles = getTestFiles(path.join(repoPath, 'tests'));
     
-    // Get helper methods from the changed file
-    const currentContent = getFileAtCommit(commitSha, filePath, repoPath);
-    const helpers = extractHelpersFromContent(currentContent);
-    
-    // For each helper method, find which tests use it
-    for (const helper of helpers) {
-      const impactedTestFiles = findTestsUsingHelper(helper, testFiles);
+    // If no tests were added or removed but file was modified, 
+    // find tests that exist in both versions (potentially modified)
+    if (impacts.length === 0 && currentTests.length > 0) {
+      const commonTests = currentTests.filter(current => 
+        parentTests.some(parent => parent.name === current.name)
+      );
       
-      for (const testInfo of impactedTestFiles) {
-        // Extract test name from the format "testName in fileName"
-        const match = testInfo.match(/^(.+) in (.+)$/);
-        if (match) {
-          impacts.push({
-            testName: match[1],
-            filePath: match[2],
-            action: 'modified'
-          });
-        }
+      for (const test of commonTests) {
+        impacts.push({
+          testName: test.name,
+          filePath,
+          action: 'modified'
+        });
       }
     }
-  } catch (error) {
-    console.warn(`Warning: Could not analyze helper file ${filePath}:`, error);
   }
   
   return impacts;
@@ -171,8 +120,8 @@ async function analyzeHelperFileChanges(
 /**
  * Extracts test information from file content
  */
-function extractTestsFromContent(content: string): PlaywrightTest[] {
-  const tests: PlaywrightTest[] = [];
+function extractTestsFromContent(content: string): { name: string; line: number }[] {
+  const tests: { name: string; line: number }[] = [];
   const lines = content.split('\n');
   
   for (let i = 0; i < lines.length; i++) {
@@ -181,8 +130,7 @@ function extractTestsFromContent(content: string): PlaywrightTest[] {
     if (testMatch) {
       tests.push({
         name: testMatch[1],
-        line: i + 1,
-        type: 'test'
+        line: i + 1
       });
     }
   }
@@ -191,22 +139,114 @@ function extractTestsFromContent(content: string): PlaywrightTest[] {
 }
 
 /**
- * Extracts helper methods from file content
+ * Checks if a file is a helper/utility file that could impact tests
  */
-function extractHelpersFromContent(content: string): string[] {
-  const helpers: string[] = [];
+function isHelperFile(filePath: string, repoPath: string): boolean {
+  // Helper files are typically .ts/.js files in tests directory that aren't test files
+  return filePath.startsWith('tests/') && 
+         (filePath.endsWith('.ts') || filePath.endsWith('.js')) && 
+         !filePath.endsWith('.spec.ts') && 
+         !filePath.endsWith('.test.ts');
+}
+
+/**
+ * Finds all test files that import/use a helper file
+ */
+function findTestsUsingHelperFile(helperFilePath: string, repoPath: string): TestImpact[] {
+  const impacts: TestImpact[] = [];
   
-  // Extract function declarations
-  const functionMatches = content.matchAll(/(?:export\s+)?(?:async\s+)?function\s+(\w+)/g);
-  for (const match of functionMatches) {
-    helpers.push(match[1]);
+  try {
+    const { execSync } = require('child_process');
+    const fs = require('fs');
+    const path = require('path');
+    
+    // Get all test files
+    const testFiles = getAllTestFiles(repoPath);
+    
+    // Check each test file for imports of the helper file
+    for (const testFile of testFiles) {
+      const testFilePath = path.join(repoPath, testFile);
+      if (fs.existsSync(testFilePath)) {
+        const content = fs.readFileSync(testFilePath, 'utf8');
+        
+        // Check if this test file imports the helper file
+        if (importsFile(content, helperFilePath)) {
+          // Get all tests in this file
+          const tests = extractTestsFromContent(content);
+          
+          for (const test of tests) {
+            impacts.push({
+              testName: test.name,
+              filePath: testFile,
+              action: 'modified'
+            });
+          }
+        }
+      }
+    }
+    
+  } catch (error) {
+    console.warn(`Warning: Could not analyze helper file ${helperFilePath}:`, error);
   }
   
-  // Extract const/let function assignments
-  const arrowFunctionMatches = content.matchAll(/(?:export\s+)?const\s+(\w+)\s*=\s*(?:\([^)]*\)|[^=]+)\s*=>/g);
-  for (const match of arrowFunctionMatches) {
-    helpers.push(match[1]);
+  return impacts;
+}
+
+/**
+ * Gets all test files in the repository
+ */
+function getAllTestFiles(repoPath: string): string[] {
+  const fs = require('fs');
+  const path = require('path');
+  const testFiles: string[] = [];
+  
+  function walkDir(dir: string, basePath: string = '') {
+    const fullDir = path.join(repoPath, dir);
+    if (!fs.existsSync(fullDir)) return;
+    
+    const items = fs.readdirSync(fullDir);
+    
+    for (const item of items) {
+      const fullPath = path.join(fullDir, item);
+      const relativePath = path.join(dir, item).replace(/\\/g, '/');
+      
+      if (fs.statSync(fullPath).isDirectory()) {
+        walkDir(path.join(dir, item), relativePath);
+      } else if (item.endsWith('.spec.ts') || item.endsWith('.test.ts')) {
+        testFiles.push(relativePath);
+      }
+    }
   }
   
-  return helpers;
+  walkDir('tests');
+  return testFiles;
+}
+
+/**
+ * Checks if a file imports another file
+ */
+function importsFile(content: string, targetFile: string): boolean {
+  // Convert Windows paths to forward slashes for consistency
+  const normalizedTarget = targetFile.replace(/\\/g, '/');
+  
+  // Remove file extension for import matching
+  const targetWithoutExt = normalizedTarget.replace(/\.(ts|js)$/, '');
+  
+  // Extract just the filename without directory for relative imports
+  const targetFileName = targetWithoutExt.split('/').pop() || '';
+  
+  // Look for various import patterns - more flexible matching
+  const importPatterns = [
+    // Direct relative imports from pages directory
+    `from\\s+['"\`]\\./pages/${targetFileName}['"\`]`,
+    `from\\s+['"\`]\\.\\./${targetFileName}['"\`]`,
+    // Any import containing the filename
+    `from\\s+['"\`][^'"\`]*/${targetFileName}['"\`]`,
+    `from\\s+['"\`][^'"\`]*${targetFileName}['"\`]`,
+  ];
+  
+  return importPatterns.some(pattern => {
+    const regex = new RegExp(pattern, 'i');
+    return regex.test(content);
+  });
 }

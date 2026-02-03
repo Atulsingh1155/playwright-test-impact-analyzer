@@ -10,15 +10,3 @@ export interface GitDiff {
   additions: string[];
   deletions: string[];
 }
-
-export interface PlaywrightTest {
-  name: string;
-  line: number;
-  type: 'test' | 'test.describe';
-}
-
-export interface HelperMethod {
-  name: string;
-  filePath: string;
-  usedInTests: string[];
-}

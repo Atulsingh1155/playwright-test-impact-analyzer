@@ -37,29 +37,6 @@ export function getCommitDiff(commitSha: string, repoPath: string): GitDiff[] {
       }
     }
 
-    // Get detailed diff for each file
-    for (const fileChange of fileChanges) {
-      if (fileChange.status !== 'deleted') {
-        try {
-          const detailedDiff = execSync(
-            `${gitPath} show ${commitSha} -- "${fileChange.fileName}"`,
-            { cwd: repoPath, encoding: 'utf8' }
-          );
-          
-          const diffLines = detailedDiff.split('\n');
-          for (const line of diffLines) {
-            if (line.startsWith('+') && !line.startsWith('+++')) {
-              fileChange.additions.push(line.substring(1));
-            } else if (line.startsWith('-') && !line.startsWith('---')) {
-              fileChange.deletions.push(line.substring(1));
-            }
-          }
-        } catch (error) {
-          // Ignore errors for individual files
-        }
-      }
-    }
-
     return fileChanges;
   } catch (error) {
     throw new Error(`Failed to get commit diff: ${error}`);
@@ -74,16 +51,6 @@ export function isTestFile(filePath: string): boolean {
 }
 
 /**
- * Checks if a file path is a helper/utility file
- */
-export function isHelperFile(filePath: string): boolean {
-  return filePath.endsWith('.ts') && !isTestFile(filePath) && 
-         (filePath.includes('/helpers/') || 
-          filePath.includes('/utils/') || 
-          filePath.includes('/lib/'));
-}
-
-/**
  * Gets the content of a file at a specific commit
  */
 export function getFileAtCommit(commitSha: string, filePath: string, repoPath: string): string {
@@ -94,7 +61,6 @@ export function getFileAtCommit(commitSha: string, filePath: string, repoPath: s
       { cwd: repoPath, encoding: 'utf8' }
     );
   } catch (error) {
-    // File might not exist at this commit, return empty string
     return '';
   }
 }
@@ -105,17 +71,25 @@ export function getFileAtCommit(commitSha: string, filePath: string, repoPath: s
 export function getFileAtParentCommit(commitSha: string, filePath: string, repoPath: string): string {
   try {
     const gitPath = process.platform === 'win32' ? '"C:\\Program Files\\Git\\bin\\git.exe"' : 'git';
-    const parentCommit = execSync(
-      `${gitPath} rev-parse ${commitSha}^`,
+    
+    // Use log to get parent commit instead of rev-parse to avoid caret issues
+    const logOutput = execSync(
+      `${gitPath} log --format=%H -n 2 ${commitSha}`,
       { cwd: repoPath, encoding: 'utf8' }
     ).trim();
+    
+    const commits = logOutput.split('\n');
+    if (commits.length < 2) {
+      return '';
+    }
+    
+    const parentCommit = commits[1];
     
     return execSync(
       `${gitPath} show ${parentCommit}:${filePath}`,
       { cwd: repoPath, encoding: 'utf8' }
     );
   } catch (error) {
-    // File might not exist at parent commit, return empty string
     return '';
   }
 }
