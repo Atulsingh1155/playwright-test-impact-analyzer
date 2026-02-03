@@ -72,7 +72,3 @@ Impact analysis for commit 45433fd:
 - Node.js 16+
 - Git installed
 - A local copy of the repository you want to analyze
-
-## Built for
-
-This was made for the Empirical AI Engineer assignment. The idea is to help figure out which tests to run when code changes, instead of running everything.
